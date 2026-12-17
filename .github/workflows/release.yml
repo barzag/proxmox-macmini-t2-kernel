@@ -3,6 +3,11 @@ name: Promote existing T2 release
 on:
   workflow_dispatch:
     inputs:
+      hardware_verified:
+        description: "I tested this build on Macmini8,1 (boot, storage, network, sensors and fan)"
+        required: true
+        default: false
+        type: boolean
       tag:
         description: "Existing T2 release tag to promote"
         required: true
@@ -14,7 +19,7 @@ permissions:
 jobs:
   promote:
     name: Validate and promote existing release
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.hardware_verified
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -29,6 +34,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          [[ "$RELEASE_TAG" =~ ^auto-([0-9]+\.[0-9]+\.[0-9]+-[0-9]+)-pve-t2-[a-f0-9]{64}$ ]]
+          version="${BASH_REMATCH[1]}"
           echo "Inspecting release:"
           echo "${RELEASE_TAG}"
 
@@ -137,6 +144,13 @@ jobs:
           fi
 
           echo
+          [[ "$DRAFT" == false && "$PRERELEASE" == true ]]
+          gh release download "$RELEASE_TAG" --dir verify
+          (
+            cd verify
+            sha256sum "proxmox-kernel-${version}-pve-t2_${version}_amd64.deb" \
+              "proxmox-headers-${version}-pve-t2_${version}_amd64.deb" | cmp - SHA256SUMS
+          )
           echo "Release validated."
           echo "ID:         ${RELEASE_ID}"
           echo "Name:       ${RELEASE_NAME}"
