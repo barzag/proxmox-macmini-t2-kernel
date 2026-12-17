@@ -1,113 +1,53 @@
 #!/usr/bin/env bash
+set -Eeuo pipefail
+export LC_ALL=C
+cd "${PVE_DIR:-proxmox-pve-kernel}"
+[[ "${KERNEL_VERSION:?}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]] || exit 1
+release="$KERNEL_VERSION-pve-t2"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+shopt -s nullglob
+debs=(proxmox-{kernel,headers}-*-pve-t2_*.deb)
+fail() { echo "ERROR: $*" >&2; exit 1; }
+[[ ${#debs[@]} == 2 ]] || fail "Expected exactly two T2 packages"
+for kind in kernel headers; do
+  package="proxmox-$kind-$release"
+  file="${package}_${KERNEL_VERSION}_amd64.deb"
+  [[ -f "$file" && ! -L "$file" ]] || fail "Missing $file"
+  [[ "$(dpkg-deb -f "$file" Package)" == "$package" &&
+     "$(dpkg-deb -f "$file" Version)" == "$KERNEL_VERSION" &&
+     "$(dpkg-deb -f "$file" Architecture)" == amd64 ]] || fail "Metadata mismatch in $file"
+  # Read the complete payload, extracting only the files needed for checks.
+  dpkg-deb --fsys-tarfile "$file" | tar -tf - > "$tmp/$kind.list"
+done
 
-set -euo pipefail
-
-PVE_DIR="${PVE_DIR:-proxmox-pve-kernel}"
-
-if [[ -z "${KERNEL_VERSION:-}" ]]; then
-  echo "ERROR: KERNEL_VERSION is not defined" >&2
-  exit 1
-fi
-
-TEMP_DIR="${RUNNER_TEMP:-/tmp}"
-
-echo
-echo "Build completed. Validating packages..."
-
-KERNEL_DEB="$(
-  find "${PVE_DIR}" \
-    -maxdepth 1 \
-    -type f \
-    -name "proxmox-kernel-*-pve-t2_*.deb" \
-    -print |
-  sed -n "1p"
-)"
-
-HEADER_DEB="$(
-  find "${PVE_DIR}" \
-    -maxdepth 1 \
-    -type f \
-    -name "proxmox-headers-*-pve-t2_*.deb" \
-    -print |
-  sed -n "1p"
-)"
-
-if [[ -z "${KERNEL_DEB}" ]]; then
-  echo "ERROR: T2 kernel package was not generated" >&2
-  exit 1
-fi
-
-if [[ -z "${HEADER_DEB}" ]]; then
-  echo "ERROR: T2 headers package was not generated" >&2
-  exit 1
-fi
-
-echo
-echo "Kernel package:"
-
-dpkg-deb \
-  --show \
-  --showformat='Package: ${Package}\nVersion: ${Version}\nArchitecture: ${Architecture}\n' \
-  "${KERNEL_DEB}"
-
-echo
-echo "Headers package:"
-
-dpkg-deb \
-  --show \
-  --showformat='Package: ${Package}\nVersion: ${Version}\nArchitecture: ${Architecture}\n' \
-  "${HEADER_DEB}"
-
-KERNEL_CONTENTS="${TEMP_DIR}/kernel-package.list"
-EXPECTED_VMLINUZ="/boot/vmlinuz-${KERNEL_VERSION}-pve-t2"
-
-if ! dpkg-deb -c "${KERNEL_DEB}" > "${KERNEL_CONTENTS}"; then
-  echo "ERROR: unable to inspect generated kernel package" >&2
-  exit 1
-fi
-
-if ! grep -Fq "${EXPECTED_VMLINUZ}" "${KERNEL_CONTENTS}"; then
-  echo "ERROR: expected T2 vmlinuz was not found in the package" >&2
-  echo "Expected: ${EXPECTED_VMLINUZ}"
-
-  echo
-  echo "Files found under /boot:"
-
-  grep -F "/boot/" "${KERNEL_CONTENTS}" || true
-
-  exit 1
-fi
-
-echo
-echo "Validated T2 kernel image:"
-
-grep -F "${EXPECTED_VMLINUZ}" "${KERNEL_CONTENTS}"
-
-echo
-echo "Generating SHA256 checksums..."
-
-sha256sum \
-  "${KERNEL_DEB}" \
-  "${HEADER_DEB}" \
-  | tee "${PVE_DIR}/SHA256SUMS"
-
-echo
-echo "T2 KERNEL BUILD SUCCESSFUL"
-echo "Kernel: ${KERNEL_VERSION}-pve-t2"
-
-if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-  echo "kernel_deb=${KERNEL_DEB}" >> "${GITHUB_OUTPUT}"
-  echo "header_deb=${HEADER_DEB}" >> "${GITHUB_OUTPUT}"
-fi
-
-if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-  cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
-
-## T2 kernel build
-- Target: \`Macmini8,1\`
-- Kernel: \`${KERNEL_VERSION}-pve-t2\`
-- Build result: **SUCCESS**
-- Kernel package: \`$(basename "${KERNEL_DEB}")\`
-- Headers package: \`$(basename "${HEADER_DEB}")\`
-EOF
-fi
+kernel=${debs[0]}
+headers=${debs[1]}
+image="./boot/vmlinuz-$release"
+config="./boot/config-$release"
+symbols="./usr/src/linux-headers-$release/Module.symvers"
+for path in "$image" "$config"; do
+  dpkg-deb --fsys-tarfile "$kernel" | tar -xOf - "$path" > "$tmp/${path##*/}"
+done
+dpkg-deb --fsys-tarfile "$headers" | tar -xOf - "$symbols" > "$tmp/symbols"
+[[ -s "$tmp/symbols" && -s "$tmp/vmlinuz-$release" ]] || fail "Empty kernel or headers"
+grep -Fxq 'CONFIG_SENSORS_APPLESMC=m' "$tmp/config-$release" || fail "Missing AppleSMC config"
+for module in applesmc zfs; do
+  grep -E '^\./(usr/)?lib/modules/' "$tmp/kernel.list" |
+    grep -F "/modules/$release/" |
+    grep -E "/$module\.ko(\.(xz|gz|zst))?$" >/dev/null || fail "Missing $module for $release"
+done
+# Linux x86 boot protocol: HdrS and the kernel_version pointer.
+python3 - "$tmp/vmlinuz-$release" "$release" <<'PY'
+import sys
+with open(sys.argv[1], 'rb') as f:
+    data = f.read()
+offset = 0x200 + int.from_bytes(data[0x20e:0x210], 'little')
+if (data[0x202:0x206] != b'HdrS' or offset <= 0x200 or
+        not data[offset:].startswith(sys.argv[2].encode() + b' ')):
+    sys.exit('Kernel boot header or embedded release mismatch')
+PY
+sha256sum "$kernel" "$headers" > "$tmp/SHA256SUMS"
+sha256sum --strict -c "$tmp/SHA256SUMS"
+mv "$tmp/SHA256SUMS" SHA256SUMS
+echo "Validated packages for $release (hardware untested)"

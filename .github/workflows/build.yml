@@ -2,6 +2,8 @@ name: Build T2 kernel
 
 on:
   workflow_dispatch:
+  push:
+    branches: ['ci/t2-build-guard']
   schedule:
     - cron: '17 */6 * * *'
 
@@ -15,14 +17,12 @@ permissions:
 jobs:
   discover:
     name: Discover, validate and build changed upstream revisions
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/ci/t2-build-guard'
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     outputs:
       changed: ${{ steps.compat.outputs.compatible == 'true' && steps.candidate.outputs.changed == 'true' && 'true' || 'false' }}
-      promote: ${{ steps.compat.outputs.compatible == 'true' && steps.candidate.outputs.promote == 'true' && 'true' || 'false' }}
-      release_id: ${{ steps.candidate.outputs.release_id }}
       tag: ${{ steps.candidate.outputs.tag }}
       kernel: ${{ steps.pve_repo.outputs.kernel }}
       pve_sha: ${{ steps.pve.outputs.sha }}
@@ -35,6 +35,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+        with:
+          persist-credentials: false
+
+      - name: Test build safeguards
+        run: bash tests/build-guards.sh
 
       - name: Discover latest published Proxmox kernel
         id: pve_repo
@@ -141,28 +147,11 @@ jobs:
           )"
 
           CHANGED=false
-          PROMOTE=false
-          RELEASE_ID=""
-
           case "${STATUS}" in
             200)
-              RELEASE_ID="$(jq -r '.id' release.json)"
-
+              jq -e '.draft | type == "boolean"' release.json >/dev/null
               if [[ "$(jq -r '.draft' release.json)" == true ]]; then
                 CHANGED=true
-              elif [[ "$(jq -r '.prerelease' release.json)" == true ]]; then
-                PROMOTE=true
-              else
-                LATEST_ID="$(
-                  gh api \
-                    "repos/${GH_REPO}/releases/latest" \
-                    --jq '.id' \
-                    2>/dev/null || true
-                )"
-
-                if [[ "${LATEST_ID}" != "${RELEASE_ID}" ]]; then
-                  PROMOTE=true
-                fi
               fi
               ;;
 
@@ -179,8 +168,6 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "changed=${CHANGED}"
-            echo "promote=${PROMOTE}"
-            echo "release_id=${RELEASE_ID}"
           } >> "${GITHUB_OUTPUT}"
 
           {
@@ -188,7 +175,6 @@ jobs:
             echo "## Release candidate"
             echo "- Tag: \`${TAG}\`"
             echo "- Build required: \`${CHANGED}\`"
-            echo "- Promotion/Latest repair required: \`${PROMOTE}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Prepare T2 build tree for Macmini8,1
@@ -245,7 +231,9 @@ jobs:
 
           docker run \
             --rm \
-            -v "${PWD}:/workspace" \
+            -e PVE_SHA="${{ steps.pve.outputs.sha }}" \
+            -v "${PWD}/${PVE_DIR}:/workspace/${PVE_DIR}" \
+            -v "${PWD}/scripts/check-build-sources.sh:/check-build-sources.sh:ro" \
             -w "/workspace/${PVE_DIR}" \
             "${DOCKER_IMAGE}" \
             bash -lc '
@@ -368,6 +356,7 @@ jobs:
                 --add safe.directory \
                 "${BUILD_KERNEL_DIR}"
 
+              git config --global --add safe.directory "$PWD/submodules/ubuntu-kernel"
               echo "Initializing exact Proxmox submodules..."
 
               git submodule update \
@@ -381,6 +370,7 @@ jobs:
                 submodules/zfsonlinux
 
               echo
+              bash /check-build-sources.sh
               echo "Building kernel..."
               echo
 
@@ -421,8 +411,6 @@ jobs:
             STATE="WAITING_FOR_COMPATIBILITY"
           elif [[ "${{ steps.candidate.outputs.changed }}" == "true" ]]; then
             STATE="BUILD_REQUIRED"
-          elif [[ "${{ steps.candidate.outputs.promote }}" == "true" ]]; then
-            STATE="PROMOTION_REQUIRED"
           elif [[ "${{ steps.compat.outputs.compatible }}" == "true" ]]; then
             STATE="UP_TO_DATE"
           else
@@ -466,54 +454,6 @@ jobs:
           - Package validation: \`${{ steps.packages.outcome }}\`
           - Artifact upload: \`${{ steps.upload.outcome }}\`
           EOF_SUMMARY
-
-  promote:
-    name: Promote existing validated release
-    needs: discover
-    if: needs.discover.outputs.promote == 'true' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
-
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      RELEASE_ID: ${{ needs.discover.outputs.release_id }}
-      RELEASE_TAG: ${{ needs.discover.outputs.tag }}
-
-    steps:
-      - name: Promote release to stable Latest
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          [[ -n "${RELEASE_ID}" ]] || {
-            echo "ERROR: release ID is empty"
-            exit 1
-          }
-
-          gh api \
-            --method PATCH \
-            "repos/${GH_REPO}/releases/${RELEASE_ID}" \
-            -F draft=false \
-            -F prerelease=false \
-            -f make_latest=true \
-            > promoted-release.json
-
-          [[ "$(jq -r '.draft' promoted-release.json)" == false ]]
-          [[ "$(jq -r '.prerelease' promoted-release.json)" == false ]]
-
-          LATEST_ID="$(
-            gh api \
-              "repos/${GH_REPO}/releases/latest" \
-              --jq '.id'
-          )"
-
-          [[ "${LATEST_ID}" == "${RELEASE_ID}" ]] || {
-            echo "ERROR: promoted release was not marked as Latest"
-            exit 1
-          }
 
   publish:
     name: Publish validated kernel release
@@ -563,8 +503,10 @@ jobs:
             exit 1
           }
 
-          sed -i 's#  proxmox-pve-kernel/#  #' SHA256SUMS
-          sha256sum -c SHA256SUMS
+          [[ "${DEBS[0]}" == "proxmox-headers-${KERNEL_VERSION}-pve-t2_${KERNEL_VERSION}_amd64.deb" ]]
+          [[ "${DEBS[1]}" == "proxmox-kernel-${KERNEL_VERSION}-pve-t2_${KERNEL_VERSION}_amd64.deb" ]]
+          [[ "$(find . -mindepth 1 | wc -l)" == 3 ]]
+          sha256sum "${DEBS[1]}" "${DEBS[0]}" | cmp - SHA256SUMS
 
           for DEB in "${DEBS[@]}"; do
             dpkg-deb -W \
@@ -647,25 +589,8 @@ jobs:
             release-assets/* \
             --clobber
 
-          gh release edit \
-            "${RELEASE_TAG}" \
-            --draft=false \
-            --latest \
+          # Verify the bytes stored by GitHub while the release is still private.
+          gh release download "${RELEASE_TAG}" --dir uploaded
+          diff -qr release-assets uploaded
+          gh release edit "${RELEASE_TAG}" --draft=false --prerelease --latest=false \
             --notes-file release-notes.md
-
-          RELEASE_ID="$(
-            gh api \
-              "repos/${GH_REPO}/releases/tags/${RELEASE_TAG}" \
-              --jq '.id'
-          )"
-
-          LATEST_ID="$(
-            gh api \
-              "repos/${GH_REPO}/releases/latest" \
-              --jq '.id'
-          )"
-
-          [[ "${RELEASE_ID}" == "${LATEST_ID}" ]] || {
-            echo "ERROR: published release is not GitHub Latest"
-            exit 1
-          }
