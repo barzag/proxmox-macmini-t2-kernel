@@ -27,13 +27,10 @@ git commit -qm fixture
 PVE_SHA=$(git rev-parse HEAD)
 export PVE_SHA
 (
-  export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
   git config --global --add safe.directory "$PWD"
-  reject git -C submodules/ubuntu-kernel archive HEAD README
-  grep -q 'dubious ownership' "$tmp/rejected"
-  # Nested ZFS repositories are created by the container itself in production.
   bash "$scripts/check-build-sources.sh"
-  reject git -C "$tmp/upstream" status
+  printf "%s\n" "$PWD" "$PWD/submodules/ubuntu-kernel" "$PWD/submodules/zfsonlinux" > "$tmp/expected"
+  git config --global --get-all safe.directory | diff -u "$tmp/expected" -
 )
 echo dirty >> submodules/ubuntu-kernel/README
 reject bash "$scripts/check-build-sources.sh"
@@ -58,6 +55,7 @@ PY
 build() {
   local name="proxmox-$1-$release"
   mkdir -p "$1/DEBIAN"
+  chmod 0755 "$1/DEBIAN"
   cat > "$1/DEBIAN/control" <<CONTROL
 Package: $name
 Version: $KERNEL_VERSION
