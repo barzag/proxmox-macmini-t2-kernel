@@ -9,9 +9,9 @@
 Personal kernel builds for **Mac mini 2018 (Macmini8,1)** running Proxmox on Debian Trixie.
 
 - **Patches:** T2 Linux AppleSMC 3001–3006 + 3008, for sensors and fan support.
-- **Builds:** upstream checks every 6 hours; automatic prereleases after successful compilation.
+- **Builds:** GitHub Actions checks upstream every six hours. New builds from `main` are published automatically as regular releases marked **Latest** after package validation and a byte-for-byte comparison of the uploaded files.
 
-Builds from main are published only as prereleases. The scheduled job never changes Latest. After testing a candidate on a spare Macmini8,1, use **Promote existing T2 release** with its exact tag and hardware confirmation. A checksum verifies file integrity, not bootability or authenticity. Never install a candidate unattended on a production host.
+**Latest** indicates that the automated checks passed. Test boot, storage, networking, sensors and fan operation on a Macmini8,1 before production use. Keep a known working kernel for recovery.
 
 Run `bash tests/build-guards.sh` on Linux with Git, Python 3 and dpkg to exercise the source and package checks.
 
