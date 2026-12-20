@@ -592,5 +592,5 @@ jobs:
           # Verify the bytes stored by GitHub while the release is still private.
           gh release download "${RELEASE_TAG}" --dir uploaded
           diff -qr release-assets uploaded
-          gh release edit "${RELEASE_TAG}" --draft=false --prerelease --latest=false \
+          gh release edit "${RELEASE_TAG}" --draft=false --prerelease=false --latest=true \
             --notes-file release-notes.md
