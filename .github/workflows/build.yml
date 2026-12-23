@@ -291,6 +291,7 @@ jobs:
                 gcc \
                 git \
                 kmod \
+                libbabeltrace2-dev \
                 libdw-dev \
                 libelf-dev \
                 libiberty-dev \
@@ -302,6 +303,7 @@ jobs:
                 lintian \
                 lz4 \
                 perl-modules \
+                pkgconf \
                 python3-dev \
                 python3-minimal \
                 rsync \
@@ -314,6 +316,10 @@ jobs:
                 zlib1g-dev \
                 zstd \
                 >/dev/null
+
+              # Check perf dependencies before the lengthy kernel build.
+              pkg-config --version
+              pkg-config --modversion babeltrace2 babeltrace2-ctf-writer
 
               git config \
                 --global \
